@@ -237,6 +237,7 @@ eval "$(zoxide init zsh)"
 # CUSTOM FUNCTIONS
 # ───────────────────────────────
 
+
 # Make directory and cd into it
 mkcd() {
     mkdir -p "$1" && cd "$1"
@@ -250,7 +251,6 @@ backup() {
 # ───────────────────────────────
 # ENVIRONMENT
 # ───────────────────────────────
-. "$HOME/.local/bin/env"
 
 # Wine controller support
 export SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=1
