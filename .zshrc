@@ -200,7 +200,7 @@ alias la='eza -al'
 alias lsa='eza -a --icons'
 alias tree='eza -T'
 alias ls='eza --icons'
-alias python='python3'
+alias python='/home/luffie/.local/share/uv/python/cpython-3.15-linux-x86_64-gnu/bin/python3.15'
 alias speedtest='speedtest-cli'
 alias vi='nvim'
 alias anime='ani-cli'
@@ -251,6 +251,8 @@ backup() {
 # ───────────────────────────────
 # ENVIRONMENT
 # ───────────────────────────────
+# Go
+export PATH="/usr/local/go/bin:$HOME/go/bin:$PATH"
 
 # Wine controller support
 export SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=1
@@ -263,3 +265,18 @@ if [[ -d /opt/cuda/bin ]]; then
     export LD_LIBRARY_PATH="/opt/cuda/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
     export CUDA_HOME="/opt/cuda"
 fi
+
+
+
+. "$HOME/.local/bin/env"
+
+
+# Added by Antigravity CLI installer
+export PATH="/home/luffie/.local/bin:$PATH"
+
+export PATH=$PATH:/home/luffie/.spicetify
+export PATH=$PATH:~/.spicetify
+
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"  # This loads nvm
+[ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"  # This loads nvm bash_completion
