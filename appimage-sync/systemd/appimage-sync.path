@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch ~/appimage for new or removed AppImages
+
+[Path]
+PathChanged=%h/appimage
+Unit=appimage-sync.service
+
+[Install]
+WantedBy=default.target

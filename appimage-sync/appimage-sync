@@ -1,0 +1,332 @@
+#!/usr/bin/python3 -I
+"""appimage-sync: add every AppImage in ~/appimage to the Start menu.
+
+For each AppImage in the folder it:
+  * makes the file executable
+  * reads the .desktop file and icon packed inside the AppImage
+    (with unsquashfs; the AppImage itself is never run)
+  * writes ~/.local/share/applications/appimage-<name>.desktop with
+    Exec/Icon pointing at the AppImage and the extracted icon
+  * removes menu entries whose AppImage is gone
+
+Run it by hand, or let the appimage-sync.path systemd unit run it
+whenever the folder changes.
+
+Usage: appimage-sync [--force] [--quiet]
+  --force   rebuild every entry even if it looks up to date
+"""
+import configparser
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HOME = Path.home()
+APP_DIR = HOME / "appimage"
+ICON_DIR = APP_DIR / "icons"
+MENU_DIR = HOME / ".local/share/applications"
+PREFIX = "appimage-"
+MARK = "X-AppImage-Sync"
+SKIP_SUFFIXES = (".part", ".crdownload", ".download", ".tmp", ".partial")
+
+FORCE = "--force" in sys.argv
+QUIET = "--quiet" in sys.argv
+
+
+def log(msg):
+    if not QUIET:
+        print(msg)
+
+
+# ---------------------------------------------------------------- helpers
+
+def is_appimage(path: Path) -> bool:
+    """AppImages carry 'AI' + type byte at offset 8 of the ELF header."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(11)
+    except OSError:
+        return False
+    return head[:4] == b"\x7fELF" and head[8:10] == b"AI" and head[10] in (1, 2)
+
+
+def squashfs_offset(path: Path) -> int:
+    """The squashfs image starts right after the ELF runtime's section table."""
+    with path.open("rb") as f:
+        ident = f.read(16)
+        is64 = ident[4] == 2
+        endian = "<" if ident[5] == 1 else ">"
+        if is64:
+            f.seek(0x28)
+            (shoff,) = struct.unpack(endian + "Q", f.read(8))
+            f.seek(0x3A)
+        else:
+            f.seek(0x20)
+            (shoff,) = struct.unpack(endian + "I", f.read(4))
+            f.seek(0x2E)
+        shentsize, shnum = struct.unpack(endian + "HH", f.read(4))
+    return shoff + shentsize * shnum
+
+
+def slugify(stem: str) -> str:
+    """'SpotiFLAC-v5.2.7-linux-x86_64' -> 'spotiflac'"""
+    s = re.sub(r"\.appimage$", "", stem, flags=re.I)
+    s = re.sub(r"[-_ .]?(linux|x86[-_]64|amd64|aarch64|arm64|armhf|i[3-6]86)\b", "", s, flags=re.I)
+    s = re.sub(r"[-_ .]?v?\d+(\.\d+)+.*$", "", s)
+    s = re.sub(r"[^A-Za-z0-9]+", "-", s).strip("-").lower()
+    return s or "app"
+
+
+def pretty_name(stem: str) -> str:
+    s = re.sub(r"\.appimage$", "", stem, flags=re.I)
+    s = re.sub(r"[-_ .]?(linux|x86[-_]64|amd64|aarch64|arm64|armhf|i[3-6]86)\b", "", s, flags=re.I)
+    s = re.sub(r"[-_ .]?v?\d+(\.\d+)+.*$", "", s)
+    return re.sub(r"[-_]+", " ", s).strip() or stem
+
+
+class Squash:
+    """Pull single files out of an AppImage, following symlinks inside it."""
+
+    def __init__(self, image: Path, offset: int, workdir: Path):
+        self.image, self.offset, self.root = image, offset, workdir / "root"
+        self._listing = None
+
+    def listing(self):
+        if self._listing is None:
+            out = subprocess.run(
+                ["unsquashfs", "-o", str(self.offset), "-lc", "-d", "", str(self.image)],
+                capture_output=True, text=True,
+            )
+            if out.returncode != 0:
+                raise RuntimeError(out.stderr.strip() or "unsquashfs failed")
+            self._listing = [l.lstrip("/") for l in out.stdout.splitlines() if l.strip()]
+        return self._listing
+
+    def extract(self, rel: str, depth: int = 0):
+        """Return a real local path for `rel`, or None."""
+        if depth > 8:
+            return None
+        rel = os.path.normpath(rel).lstrip("/")
+        subprocess.run(
+            ["unsquashfs", "-o", str(self.offset), "-f", "-q", "-n", "-no-xattrs",
+             "-d", str(self.root), str(self.image), rel],
+            capture_output=True,
+        )
+        p = self.root / rel
+        if p.is_symlink():
+            target = os.readlink(p)
+            nxt = target.lstrip("/") if target.startswith("/") else os.path.join(os.path.dirname(rel), target)
+            return self.extract(nxt, depth + 1)
+        return p if p.is_file() else None
+
+
+def find_icon(sq: Squash, icon_name: str):
+    files = sq.listing()
+    candidates = []
+    if icon_name:
+        base = Path(icon_name).name
+        stem = re.sub(r"\.(png|svg|xpm)$", "", base)
+        for ext in (".svg", ".png"):
+            if stem + ext in files:
+                candidates.append(stem + ext)
+        sized = []
+        for f in files:
+            m = re.match(rf"usr/share/(icons/hicolor/(\d+)x\d+|icons/hicolor/scalable|pixmaps)/.*?{re.escape(stem)}\.(png|svg)$", f)
+            if m:
+                size = 10_000 if f.endswith(".svg") else int(m.group(2) or 0)
+                sized.append((size, f))
+        candidates += [f for _, f in sorted(sized, reverse=True)]
+    candidates.append(".DirIcon")
+    for rel in candidates:
+        p = sq.extract(rel)
+        if p:
+            return p
+    return None
+
+
+def icon_ext(p: Path) -> str:
+    head = p.read_bytes()[:256]
+    if head.startswith(b"\x89PNG"):
+        return ".png"
+    if b"<svg" in head or head.lstrip().startswith(b"<?xml"):
+        return ".svg"
+    return ".png"
+
+
+def exec_args(exec_line: str) -> str:
+    """Keep the arguments of the original Exec (e.g. %U), drop the program."""
+    tokens = exec_line.split()
+    if tokens and tokens[0] == "env":          # env VAR=1 prog args
+        tokens = tokens[1:]
+    while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
+        tokens = tokens[1:]
+    return " ".join(tokens[1:])                 # drop the program itself
+
+
+MAIN_CATEGORIES = {"AudioVideo", "Audio", "Video", "Development", "Education", "Game",
+                   "Graphics", "Network", "Office", "Science", "Settings", "System", "Utility"}
+
+
+def fix_categories(value: str) -> str:
+    """Keep one main category (plus Audio/Video under AudioVideo) so the app
+    is listed once in the menu."""
+    cats = [c for c in value.split(";") if c]
+    first = next((c for c in cats if c in MAIN_CATEGORIES), None)
+    keep = []
+    for c in cats:
+        if c in MAIN_CATEGORIES and c != first and not (
+            first == "AudioVideo" and c in ("Audio", "Video")
+        ):
+            continue
+        if c not in keep:
+            keep.append(c)
+    return ";".join(keep or ["Utility"]) + ";"
+
+
+def quote(path: Path) -> str:
+    s = str(path)
+    return f'"{s}"' if re.search(r'[\s"\'\\$`]', s) else s
+
+
+# ------------------------------------------------------------- main logic
+
+def build_entry(app: Path, slug: str, sq: Squash):
+    files = sq.listing()
+    desk_rel = next((f for f in files if "/" not in f and f.endswith(".desktop")), None)
+    if desk_rel is None:
+        desk_rel = next((f for f in files if f.startswith("usr/share/applications/") and f.endswith(".desktop")), None)
+
+    cp = configparser.RawConfigParser(strict=False, interpolation=None, delimiters=("=",))
+    cp.optionxform = str
+    if desk_rel and (p := sq.extract(desk_rel)):
+        try:
+            cp.read(p, encoding="utf-8")
+        except configparser.Error as e:
+            log(f"  ! could not parse packed .desktop ({e}); using defaults")
+            cp = configparser.RawConfigParser(interpolation=None, delimiters=("=",))
+            cp.optionxform = str
+    if not cp.has_section("Desktop Entry"):
+        cp.add_section("Desktop Entry")
+    de = cp["Desktop Entry"]
+
+    de["Type"] = "Application"
+    de.setdefault("Name", pretty_name(app.name))
+    de.setdefault("Terminal", "false")
+    de.setdefault("Categories", "Utility;")
+    de["Categories"] = fix_categories(de["Categories"])
+
+    # Exec lines for the main entry and any [Desktop Action ...] sections
+    for sec in cp.sections():
+        if sec == "Desktop Entry" or sec.startswith("Desktop Action"):
+            args = exec_args(cp[sec].get("Exec", ""))
+            if sec == "Desktop Entry" and not args:
+                args = "%U" if "MimeType" in de else ""
+            cp[sec]["Exec"] = f"{quote(app)} {args}".strip()
+    de.pop("TryExec", None)
+    de["TryExec"] = str(app)
+
+    # Icon
+    icon = find_icon(sq, de.get("Icon", ""))
+    if icon:
+        ICON_DIR.mkdir(parents=True, exist_ok=True)
+        for old in ICON_DIR.glob(f"{slug}.*"):
+            old.unlink()
+        dest = ICON_DIR / (slug + icon_ext(icon))
+        shutil.copyfile(icon, dest)
+        de["Icon"] = str(dest)
+    else:
+        log("  ! no icon found inside the AppImage")
+        de["Icon"] = "application-x-executable"
+
+    for k in [k for k in de if k.startswith("X-AppImage-") and k != MARK]:
+        if k not in ("X-AppImage-Version",):
+            del de[k]
+    de[MARK] = str(app)
+
+    lines = []
+    for sec in cp.sections():
+        lines.append(f"[{sec}]")
+        lines += [f"{k}={v}" for k, v in cp[sec].items()]
+        lines.append("")
+    return "\n".join(lines)
+
+
+def managed_entries():
+    """{appimage path: desktop file} for entries this script created."""
+    out = {}
+    for d in MENU_DIR.glob(PREFIX + "*.desktop"):
+        try:
+            for line in d.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith(MARK + "="):
+                    out[line.split("=", 1)[1]] = d
+                    break
+        except OSError:
+            pass
+    return out
+
+
+def main():
+    APP_DIR.mkdir(exist_ok=True)
+    MENU_DIR.mkdir(parents=True, exist_ok=True)
+    existing = managed_entries()
+    seen, changed, used_slugs = set(), False, set()
+
+    for app in sorted(APP_DIR.iterdir()):
+        if not app.is_file() or app.name.lower().endswith(SKIP_SUFFIXES) or not is_appimage(app):
+            continue
+        seen.add(str(app))
+
+        if not os.access(app, os.X_OK):
+            app.chmod(app.stat().st_mode | 0o111)
+
+        slug = slugify(app.name)
+        base = slug
+        n = 2
+        while slug in used_slugs:
+            slug, n = f"{base}-{n}", n + 1
+        used_slugs.add(slug)
+
+        old = existing.get(str(app))
+        desktop = old or MENU_DIR / f"{PREFIX}{slug}.desktop"
+        if old and old.name != f"{PREFIX}{slug}.desktop":
+            slug = old.name[len(PREFIX):-len(".desktop")]
+        if not FORCE and desktop.exists() and desktop.stat().st_mtime >= app.stat().st_mtime:
+            continue
+
+        log(f"+ {app.name}")
+        try:
+            with tempfile.TemporaryDirectory(prefix="appimage-sync-") as tmp:
+                sq = Squash(app, squashfs_offset(app), Path(tmp))
+                text = build_entry(app, slug, sq)
+        except Exception as e:  # half-copied file, corrupt image, ...
+            log(f"  ! skipped: {e}")
+            continue
+        tmpfile = desktop.with_suffix(".tmp")
+        tmpfile.write_text(text, encoding="utf-8")
+        tmpfile.chmod(0o755)
+        tmpfile.replace(desktop)
+        log(f"  -> {desktop}")
+        changed = True
+
+    # remove entries whose AppImage was deleted or renamed
+    for path, desk in existing.items():
+        if path not in seen:
+            log(f"- {Path(path).name} (gone) -> removing {desk.name}")
+            desk.unlink(missing_ok=True)
+            slug = desk.name[len(PREFIX):-len(".desktop")]
+            for ic in ICON_DIR.glob(f"{slug}.*"):
+                ic.unlink()
+            changed = True
+
+    if changed and shutil.which("update-desktop-database"):
+        subprocess.run(["update-desktop-database", str(MENU_DIR)], capture_output=True)
+    if not changed:
+        log("Everything is up to date.")
+
+
+if __name__ == "__main__":
+    main()
