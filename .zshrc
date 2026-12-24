@@ -204,6 +204,7 @@ alias python='/home/luffie/.local/share/uv/python/cpython-3.15-linux-x86_64-gnu/
 alias speedtest='speedtest-cli'
 alias vi='nvim'
 alias anime='ani-cli'
+alias anilist='ani-cli --anilist'
 alias paru-clean='paru -Scc --noconfirm && rm -rf ~/.cache/paru/clone/* && echo "🧹 Paru cache fully cleaned!"'
 
 # Additional useful aliases
